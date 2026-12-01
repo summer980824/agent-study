@@ -25,6 +25,9 @@ query/key/value:  [B, L, d_model]        -> [2,  5, 16]
 合并 _merge_heads: transpose(1, 2).contiguous().view(B, L, H * d_k)
                   [B, H, L, d_k]                -> [2,  5, 16]
 
+输出投影 out_proj: Linear(d_model -> d_model)
+                  [B, L, d_model]              -> [2,  5, 16]
+
 返回: (output [2, 5, 16], weights [2, 4, 5, 5])
 ```
 
@@ -242,11 +245,11 @@ def _merge_heads(self, x):
 
 ### 4. 为什么 concat 之后还需要一次线性变换
 
-因为拼接只是"按块堆放"，各头之间没有任何交流；后续的 FFN、残差流都需要一个统一的语义向量。各头的重新混合由输出投影 $W_O$ 完成——这正是 Q4 的主题。
+因为拼接只是"按块堆放"，各头之间没有任何交流；后续的 FFN、残差流都需要一个统一的语义向量。各头的重新混合由输出投影 `out_proj`（$W_O$）完成——这正是 Q4 的主题。
 
 一句话概括：**拼接是"无损收拢"，避免取单头/求平均造成的信息丢失或子空间混淆；同时它是多头输出回到 $d_{\text{model}}$、从而能参与残差连接的必要步骤。**
 
-## Q4: 为什么最后还需要 output（输出投影 W_o）？
+## Q4: 为什么 MHA 最后还需要 out_proj（输出投影 $W_O$）？
 
 标准 Transformer 的多头注意力完整定义为：
 
@@ -262,17 +265,39 @@ $$
 
 即"拼接之后还要再投影一次"，这不是可选项，而是 AITAN 定义的一部分。
 
+一句话答案：**拼接只是把各头的输出并排放好，彼此之间还没有任何交流；`out_proj` 是整个多头注意力里唯一一处可以跨头取值、按头加权汇总的地方，它把子空间各异、尺度不一的 $H$ 份结果重新组织成统一的 $d_{\text{model}}$ 维表示，并让输出与残差流的形状对齐。**
+
 ### 1. 拼接只是"并排放"，$W_O$ 才让各头真正交流
 
 拼接之后，$H$ 个头的输出占据互不相邻的特征块，彼此之间没有任何运算发生。$W_O$ 是一个可学习的线性层，它让每个输出维度都能从**所有头**那里取值：
 
 $$
-\text{out}_i=\sum_{h=1}^{H}\text{head}_h\,W_O^{(h)}
+\text{out}=\sum_{h=1}^{H}\text{head}_h\,W_O^{(h)}
 $$
 
-即每个头的输出对最终结果的贡献，由 $W_O$ 中对应那一块（行块）权重决定。**这是模型唯一一处可以自由地"按头加权汇总"的地方**——没有它，各头对最终表示的贡献方式只能是 1:1，无法调节。
+其中 $W_O^{(h)}\in\mathbb{R}^{d_v\times d_{\text{model}}}$ 是 $W_O$ 按行切出的第 $h$ 块。即每个头的输出对最终结果的贡献，由 $W_O$ 中对应那一块（行块）权重决定。**这是模型唯一一处可以自由地"按头加权汇总"的地方**——没有它，各头对最终表示的贡献方式只能是 1:1，无法调节。
 
-### 2. 纠正"同一坐标轴"的错觉
+### 2. 关键细节：$W_O$ 作用在拼接之后，不是每头各配一个矩阵
+
+把上式写开可以看到，$W_O$ 的第 $h$ 个行块 $\left(W_O\right)_{h\cdot d_v:(h+1)d_v,:}$ 可以把第 $h$ 个头的 $d_v$ 维输出**映射到最终的任意维度**上，包括别的头占据的那几段。也就是说：
+
+- 论文的 $W_O$ 是一个**完整的** $h d_v\times d_{\text{model}}$ 矩阵 → 各头之间可以互相贡献（**跨头混合**）。
+- 如果改成"每头各配一个 $d_v\times d_{\text{model}}$ 的矩阵再拼接"，那等价于一个**块对角**的 $W_O$ → 每个头只能写进自己那一段，永远无法跨头混合。
+
+两种参数化的参数量完全一样，表达能力却不同。AITAN 选的是前者，本实现用单个 `nn.Linear(d_model, d_model)` 也是前者。
+
+这个区别是可以用测试钉住的：把 `out_proj` 的权重设置成"只把第 1 个头的特征写到输出的第 2 段"，如果 `out_proj` 是块对角的就不可能做到。
+
+```python
+with torch.no_grad():
+    attn.out_proj.weight.zero_()
+    attn.out_proj.bias.zero_()
+    attn.out_proj.weight[4:, 0:4] = torch.eye(4)   # 第 1 头 -> 输出的第 2 段
+```
+
+对应测试：`tests/test_attention.py::TestMultiHeadAttentionOutputProjection::test_out_proj_can_route_information_across_heads`。
+
+### 3. 纠正"同一坐标轴"的错觉
 
 拼接之后，"头 1 的第 1 维"和"头 2 的第 1 维"处于输出向量的同一个坐标轴上，但它们来自**不同的投影、不同的子空间**，数值分布也不一样（有的头训练得锐利、权重集中在少数位置；有的头训练得平缓）。如果没有 $W_O$：
 
@@ -282,36 +307,40 @@ $$
 
 $W_O$ 给每一段特征块配上了独立的读出权重，等于告诉模型"头 1 的这一维该怎么用、头 2 的那一维该怎么用"，从而在统一的 $d_{\text{model}}$ 空间里重新组织各头的信息。类比：拼接像是把 $H$ 张照片并排贴在一张纸上，$W_O$ 才是把它们融合成一张图的曝光与色彩调整。
 
-### 3. 与残差连接、LayerNorm 的配合
+### 4. 与残差连接、LayerNorm 的配合
 
 - **残差**：$W_O$ 输出 $d_{\text{model}}$ 维，与输入 $x$ 同形，才能做 $x+\text{Sublayer}(x)$。
 - **LayerNorm**：LayerNorm 是沿特征维归一化的，它假定输入各维度的统计量是同分布的。$W_O$ 作为可学习的线性变换，可以把各头输出重新缩放到彼此可比的量级，避免某一个头因为输出方差过大而主导 LayerNorm 的归一化统计量。
 
-### 4. 本仓库当前的实现：有意停在 concat
+### 5. 当前实现
 
-day53 的实现**没有** $W_O$，`forward` 在 `_merge_heads` 之后直接返回：
+day53 的实现已经包含 $W_O$，用单个 `nn.Linear(d_model, d_model)` 实现，作用在拼接之后：
 
 ```python
-output = self._merge_heads(output)
-return output, weights
+self.out_proj = nn.Linear(d_model, d_model)
+
+...
+
+output = self._merge_heads(output)   # [B, L, H * d_k] -> [B, L, d_model]
+output = self.out_proj(output)       # 输出投影 W_O
 ```
 
-这是刻意的学习节奏安排，不是遗漏：
+组件清单：
 
-| 组件 | 状态 |
-|---|---|
-| 可学习 Q/K/V 投影 | 已实现（`w_q` / `w_k` / `w_v`） |
-| 拆头 / 逐头注意力 / 合并 | 已实现 |
-| 输出投影 $W_O$ | **未实现**，留到 Transformer Block（残差 + LayerNorm + FFN）那一课 |
+| 组件 | 状态 | 说明 |
+|---|---|---|
+| 可学习 Q/K/V 投影 | 已实现（`w_q` / `w_k` / `w_v`） | 各自 `d_model -> d_model` |
+| 拆头 / 逐头注意力 / 合并 | 已实现 | `_split_heads` / `scaled_dot_product_attention` / `_merge_heads` |
+| 输出投影 $W_O$ | 已实现（`out_proj`） | `Linear(d_model -> d_model)`，作用在 concat 之后 |
 
-理由是：$W_O$ 的意义必须放在残差流里才能讲清楚——单独看一个线性层很难理解"为什么拼接完还要再线性变换一次"。等实现完整 Block 时，`W_O` + 残差 + LayerNorm 会一起出现，那时再回头看 $W_O$ 就自然了。
+对应 PyTorch 的官方实现，`torch.nn.MultiheadAttention` 里也是 `out_proj`（`NonDynamicallyQuantizableLinear`，默认 `bias=True`），语义与 AITAN 的 $W_O$ 一致。
 
-对照 PyTorch 的官方实现，`torch.nn.MultiheadAttention` 里对应的是 `out_proj`（默认 `bias=True`），语义与 AITAN 的 $W_O$ 一致。
+需要注意 `out_proj` 带 bias 时，残差连接里 `x + out_proj(...)` 的两项不在同一个"零均值"基准上（bias 会整体平移子层输出），这是 AITAN 原始 post-LN 设计的已知小细节；现代实现多改为 pre-LN（先归一化再进子层）来缓解，等做 Transformer Block 时再展开。
 
-一句话概括：**拼接让各头的信息无损地并排放置，$W_O$ 则提供唯一一次"跨头混合 + 按头加权"的机会，把子空间各异、尺度不一的各头输出重新组织成统一的 $d_{\text{model}}$ 表示，并让后续的残差与 LayerNorm 能正常处理。**
+一句话概括：**拼接让各头的信息无损地并排放置，`out_proj` 则提供唯一一次"跨头混合 + 按头加权"的机会，把子空间各异、尺度不一的各头输出重新组织成统一的 $d_{\text{model}}$ 表示，并让后续的残差与 LayerNorm 能正常处理。**
 
 ## 延伸
 
-- 下一个自然步骤是 Transformer Block：`W_O` + 残差连接 + LayerNorm + 前馈网络（FFN）。
+- 下一个自然步骤是 Transformer Block：残差连接 + LayerNorm + 前馈网络（FFN）。
 - 完整结构参考 Vaswani et al. 2017 §3.2.2 与 §3.3。
 - 注意力权重可视化可参考 AITAN 附录 Figure 3–5，以及可视化论文 *Visualizing and Understanding Attention Mechanisms*（Zheng et al. 2019）；这也是本实现返回 `weights` 的实际用途——`weights` 形状为 `[B, H, L, L]`，每个头一张注意力矩阵。

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch import nn
 
 from agent_study.pytorch.attention import (
     MultiHeadAttention,
@@ -434,7 +435,8 @@ class TestMultiHeadAttention:
         v = attn.w_v(value).view(2, 7, 2, 4).transpose(1, 2)
         scores = q @ k.transpose(-2, -1) / (4 ** 0.5)
         expected_weights = torch.softmax(scores, dim=-1)
-        expected_output = (expected_weights @ v).transpose(1, 2).reshape(2, 5, 8)
+        merged = (expected_weights @ v).transpose(1, 2).reshape(2, 5, 8)
+        expected_output = attn.out_proj(merged)
 
         assert weights.shape == (2, 2, 5, 7)
         assert torch.allclose(weights, expected_weights, atol=1e-6)
@@ -511,3 +513,92 @@ class TestMultiHeadAttention:
         assert attn.w_q.weight.grad is not None
         assert attn.w_k.weight.grad is not None
         assert attn.w_v.weight.grad is not None
+
+
+class TestMultiHeadAttentionOutputProjection:
+    def test_out_proj_is_a_linear_layer_over_d_model(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+
+        assert isinstance(attn.out_proj, nn.Linear)
+        assert attn.out_proj.in_features == 8
+        assert attn.out_proj.out_features == 8
+
+    def test_out_proj_keeps_the_output_shape(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        query = torch.randn(2, 5, 8)
+        key = torch.randn(2, 7, 8)
+
+        output, weights = attn(query, key, key)
+
+        assert output.shape == (2, 5, 8)
+        assert weights.shape == (2, 2, 5, 7)
+
+    def test_identity_out_proj_reduces_to_the_concatenated_heads(self):
+        torch.manual_seed(0)
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(2, 5, 8)
+
+        with torch.no_grad():
+            attn.out_proj.weight.copy_(torch.eye(8))
+            attn.out_proj.bias.zero_()
+
+        output, weights = attn(x, x, x)
+
+        q = attn.w_q(x).view(2, 5, 2, 4).transpose(1, 2)
+        k = attn.w_k(x).view(2, 5, 2, 4).transpose(1, 2)
+        v = attn.w_v(x).view(2, 5, 2, 4).transpose(1, 2)
+        scores = q @ k.transpose(-2, -1) / (4 ** 0.5)
+        expected_weights = torch.softmax(scores, dim=-1)
+        expected_output = (expected_weights @ v).transpose(1, 2).reshape(2, 5, 8)
+
+        assert torch.allclose(weights, expected_weights, atol=1e-6)
+        assert torch.allclose(output, expected_output, atol=1e-6)
+
+    def test_out_proj_does_not_change_the_attention_weights(self):
+        torch.manual_seed(1)
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(1, 4, 8)
+
+        _, weights_before = attn(x, x, x)
+
+        with torch.no_grad():
+            attn.out_proj.weight.mul_(3.0)
+            attn.out_proj.bias.add_(1.0)
+
+        _, weights_after = attn(x, x, x)
+
+        assert torch.equal(weights_before, weights_after)
+
+    def test_out_proj_can_route_information_across_heads(self):
+        torch.manual_seed(2)
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(1, 3, 8)
+
+        # Route the first head into the second half of the output and drop
+        # everything else: a projection that cannot mix heads cannot do this.
+        with torch.no_grad():
+            attn.out_proj.weight.zero_()
+            attn.out_proj.bias.zero_()
+            attn.out_proj.weight[4:, 0:4] = torch.eye(4)
+
+        output, _ = attn(x, x, x)
+
+        q = attn.w_q(x).view(1, 3, 2, 4).transpose(1, 2)
+        k = attn.w_k(x).view(1, 3, 2, 4).transpose(1, 2)
+        v = attn.w_v(x).view(1, 3, 2, 4).transpose(1, 2)
+        scores = q[:, 0] @ k[:, 0].transpose(-2, -1) / (4 ** 0.5)
+        first_head = torch.softmax(scores, dim=-1) @ v[:, 0]
+
+        assert torch.allclose(output[0, :, :4], torch.zeros(1, 3, 4), atol=1e-6)
+        assert torch.allclose(output[0, :, 4:], first_head, atol=1e-6)
+
+    def test_out_proj_receives_gradients(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(2, 5, 8)
+
+        output, _ = attn(x, x, x)
+        output.sum().backward()
+
+        assert attn.out_proj.weight.grad is not None
+        assert attn.out_proj.weight.grad.abs().sum() > 0
+        assert attn.out_proj.bias.grad is not None

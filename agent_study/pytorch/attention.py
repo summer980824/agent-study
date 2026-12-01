@@ -64,6 +64,7 @@ class MultiHeadAttention(nn.Module):
         self.w_q = nn.Linear(d_model, d_model)
         self.w_k = nn.Linear(d_model, d_model)
         self.w_v = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
 
     def _split_heads(self, x):
         batch, seq_len, _ = x.shape
@@ -91,6 +92,7 @@ class MultiHeadAttention(nn.Module):
         output, weights = scaled_dot_product_attention(q, k, v, mask=mask)
 
         output = self._merge_heads(output)
+        output = self.out_proj(output)
 
         if unbatched:
             output = output.squeeze(0)
