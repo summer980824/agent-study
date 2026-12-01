@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from agent_study.pytorch.attention import (
+    MultiHeadAttention,
     causal_mask,
     scaled_dot_product_attention,
     self_attention,
@@ -395,3 +396,118 @@ class TestCausalMask:
 
         assert torch.allclose(output[:, :2], changed_output[:, :2], atol=1e-6)
         assert not torch.allclose(output[:, 2:], changed_output[:, 2:], atol=1e-6)
+
+
+class TestMultiHeadAttention:
+    def test_output_and_weight_shapes(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(2, 5, 8)
+
+        output, weights = attn(x, x, x)
+
+        assert output.shape == (2, 5, 8)
+        assert weights.shape == (2, 2, 5, 5)
+
+    def test_d_model_must_be_divisible_by_num_heads(self):
+        with pytest.raises(ValueError, match="d_model must be divisible by num_heads"):
+            MultiHeadAttention(d_model=8, num_heads=3)
+
+    def test_projections_map_d_model_to_d_model(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+
+        assert attn.w_q.in_features == 8
+        assert attn.w_q.out_features == 8
+        assert attn.w_k.in_features == 8
+        assert attn.w_v.out_features == 8
+
+    def test_matches_manual_per_head_computation(self):
+        torch.manual_seed(0)
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        query = torch.randn(2, 5, 8)
+        key = torch.randn(2, 7, 8)
+        value = torch.randn(2, 7, 8)
+
+        output, weights = attn(query, key, value)
+
+        q = attn.w_q(query).view(2, 5, 2, 4).transpose(1, 2)
+        k = attn.w_k(key).view(2, 7, 2, 4).transpose(1, 2)
+        v = attn.w_v(value).view(2, 7, 2, 4).transpose(1, 2)
+        scores = q @ k.transpose(-2, -1) / (4 ** 0.5)
+        expected_weights = torch.softmax(scores, dim=-1)
+        expected_output = (expected_weights @ v).transpose(1, 2).reshape(2, 5, 8)
+
+        assert weights.shape == (2, 2, 5, 7)
+        assert torch.allclose(weights, expected_weights, atol=1e-6)
+        assert torch.allclose(output, expected_output, atol=1e-6)
+
+    def test_each_head_weights_sum_to_one(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(2, 5, 8)
+
+        _, weights = attn(x, x, x)
+
+        assert torch.allclose(weights.sum(dim=-1), torch.ones(2, 2, 5), atol=1e-6)
+
+    def test_heads_attend_differently(self):
+        torch.manual_seed(1)
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(1, 4, 8)
+
+        _, weights = attn(x, x, x)
+
+        # Each head owns its own projection, so the heads must not collapse
+        # into one repeated distribution.
+        assert not torch.allclose(weights[0, 0], weights[0, 1])
+
+    def test_mask_must_be_boolean(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(1, 3, 8)
+
+        with pytest.raises(TypeError, match="mask must be a boolean tensor"):
+            attn(x, x, x, mask=torch.ones(3, 3))
+
+    def test_causal_mask_blocks_the_future_in_every_head(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(1, 4, 8)
+
+        _, weights = attn(x, x, x, mask=causal_mask(4))
+
+        assert torch.all(torch.triu(weights, diagonal=1) == 0)
+        assert torch.allclose(weights.sum(dim=-1), torch.ones(1, 2, 4), atol=1e-6)
+
+    def test_output_does_not_depend_on_masked_future_tokens(self):
+        torch.manual_seed(2)
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(1, 4, 8)
+        changed_x = x.clone()
+        changed_x[:, 2:] = torch.randn(1, 2, 8)
+
+        output, _ = attn(x, x, x, mask=causal_mask(4))
+        changed_output, _ = attn(changed_x, changed_x, changed_x, mask=causal_mask(4))
+
+        assert torch.allclose(output[:, :2], changed_output[:, :2], atol=1e-6)
+
+    def test_accepts_a_two_dimensional_input(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        x = torch.randn(5, 8)
+
+        output, weights = attn(x, x, x)
+
+        assert output.shape == (5, 8)
+        assert weights.shape == (2, 5, 5)
+
+    def test_gradients_reach_the_projections_and_the_inputs(self):
+        attn = MultiHeadAttention(d_model=8, num_heads=2)
+        query = torch.randn(2, 5, 8, requires_grad=True)
+        key = torch.randn(2, 7, 8, requires_grad=True)
+        value = torch.randn(2, 7, 8, requires_grad=True)
+
+        output, _ = attn(query, key, value)
+        output.sum().backward()
+
+        assert query.grad is not None
+        assert key.grad is not None
+        assert value.grad is not None
+        assert attn.w_q.weight.grad is not None
+        assert attn.w_k.weight.grad is not None
+        assert attn.w_v.weight.grad is not None
