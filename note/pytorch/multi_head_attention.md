@@ -335,7 +335,7 @@ output = self.out_proj(output)       # 输出投影 W_O
 
 对应 PyTorch 的官方实现，`torch.nn.MultiheadAttention` 里也是 `out_proj`（`NonDynamicallyQuantizableLinear`，默认 `bias=True`），语义与 AITAN 的 $W_O$ 一致。
 
-需要注意 `out_proj` 带 bias 时，残差连接里 `x + out_proj(...)` 的两项不在同一个"零均值"基准上（bias 会整体平移子层输出），这是 AITAN 原始 post-LN 设计的已知小细节；现代实现多改为 pre-LN（先归一化再进子层）来缓解，等做 Transformer Block 时再展开。
+需要注意 `out_proj` 带 bias 时，残差连接里 `x + out_proj(...)` 的两项不在同一个"零均值"基准上（bias 会整体平移子层输出），这是 AITAN 原始 post-LN 设计的已知小细节。
 
 一句话概括：**拼接让各头的信息无损地并排放置，`out_proj` 则提供唯一一次"跨头混合 + 按头加权"的机会，把子空间各异、尺度不一的各头输出重新组织成统一的 $d_{\text{model}}$ 表示，并让后续的残差与 LayerNorm 能正常处理。**
 
