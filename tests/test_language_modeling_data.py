@@ -1,8 +1,20 @@
+import warnings
+
 import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from agent_study.pytorch.language_modeling_data import create_next_token_dataset
+
+
+def test_accepts_tensor_tokens_without_copy_warning():
+    tokens = torch.tensor([0, 1, 2, 3, 4, 5])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        dataset = create_next_token_dataset(tokens, seq_len=3)
+
+    assert len(dataset) == 3
 
 
 def test_creates_sliding_windows_with_labels_shifted_by_one_token():
