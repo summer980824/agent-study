@@ -52,7 +52,7 @@ loss = loss_fn(torch.softmax(logits, dim=1), y_train) # ❌ 不要手动 Softmax
 2. **梯度简洁**：合并算子的梯度为 `softmax(logits) - one_hot(target)`，形式简单、反向传播高效。
 3. **分工明确**：训练时只需要 logits；Softmax 只在**推理时**想查看概率才用，预测类别直接 `logits.argmax(dim=1)` 即可（Softmax 是单调变换，不改变 argmax 结果）。
 
-详见 `loss_function.md`。
+详见 `day33_loss_function.md`。
 
 ## 4. Initial Loss、Final Loss、Train/Test Accuracy
 

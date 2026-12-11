@@ -172,7 +172,7 @@ $d_k$ 通常固定为 64：
 | BERT Large | 1024 | 16 | 64 |
 | GPT-2 Small | 768 | 12 | 64 |
 
-$d_k$ 固定为 64 还有一层好处：缩放因子 $\sqrt{d_k}=8$ 与头数无关，多头时分数尺度依然可控（参见 `note/pytorch/scaled_dot_product_attention.md`）。
+$d_k$ 固定为 64 还有一层好处：缩放因子 $\sqrt{d_k}=8$ 与头数无关，多头时分数尺度依然可控（参见 `note/pytorch/day51_scaled_dot_product_attention.md`）。
 
 ### 4. 提前失败比运行时报错好
 

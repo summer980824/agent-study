@@ -2,7 +2,7 @@
 
 > 对应实现：`agent_study/pytorch/generation.py`
 >
-> 相关笔记：`note/pytorch/next_token_prediction.md`、`note/pytorch/causal_mask.md`
+> 相关笔记：`note/pytorch/day59_next_token_prediction.md`、`note/pytorch/day52_causal_mask.md`
 
 本文使用以下符号：
 

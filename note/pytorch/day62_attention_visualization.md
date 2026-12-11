@@ -4,7 +4,7 @@
 >
 > 对应实现：`agent_study/pytorch/attention.py`、`agent_study/pytorch/block.py`
 >
-> 相关笔记：`note/pytorch/scaled_dot_product_attention.md`、`note/pytorch/multi_head_attention.md`、`note/pytorch/causal_mask.md`
+> 相关笔记：`note/pytorch/day51_scaled_dot_product_attention.md`、`note/pytorch/day53_multi_head_attention.md`、`note/pytorch/day52_causal_mask.md`
 
 本文使用以下符号：
 
