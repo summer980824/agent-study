@@ -1,7 +1,7 @@
 # [B, L, D] 三个维度各代表什么，以及 TokenEmbedding 和 PositionalEncoding 各自改变了什么
 B batch size，代表一次并行处理几句话
 L sequence length, 代码每句话的长度
-D embedding dim, 权重矩阵的维度
+D Embedding Dimension 表示每个 Token 对应的向量维度，也就是 Transformer 的模型隐藏维度。
 TokenEmbedding 把 ID 映射为语义向量
 PositionalEncoding 不改变 Shape 的前提下注入位置信息
 # 对照实验结论：

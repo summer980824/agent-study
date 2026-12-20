@@ -23,3 +23,12 @@ $$P(x_1,\ldots,x_T)=\prod_{t=1}^{T}P(x_t\mid x_1,\ldots,x_{t-1})$$
 - **训练与推理遵循同一约束**：训练时用 Teacher Forcing 并行计算各位置的下一 Token 预测，并用 Causal Mask 屏蔽未来信息；推理时反复把预测出的 Token 追加到末尾，再以最新位置生成下一个 Token。
 
 因此，GPT 并非没有“编码”输入，而是**在同一个 Decoder 堆栈中，通过 Causal Self-Attention 同时完成上下文表示和自回归生成**。
+
+## 本次 Notebook 实现的是 Greedy Decode，还是 Sampling？
+
+**本次只实现了 Greedy Decode，Sampling 尚未实现。** 两者使用相同的自回归流程：源序列只编码一次，Decoder 根据当前目标前缀计算最后一个位置的 logits，追加新 Token，直到生成 `<eos>` 或达到长度上限。区别只在如何从 logits 选择下一个 Token：
+
+- **Greedy Decode（已实现）**：`next_token_logits.argmax(dim=-1)` 直接选择 logits 最大的 Token。给定模型和输入后，结果是确定的，但可能陷入局部高概率、整体较普通的序列。
+- **Sampling（未实现）**：先对 logits 应用 `softmax` 得到概率分布，再用 `torch.multinomial` 随机采样，因此同一输入可能生成不同结果。本次也未实现 temperature、top-k、top-p 等采样控制方法。
+
+所以，本次实验覆盖的是**完整的 Greedy 自回归推理流程**，不能据此认为已经实现或验证了 Sampling。
