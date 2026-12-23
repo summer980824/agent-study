@@ -57,6 +57,9 @@ HF 的 `generate` 中 `top_k=0` 表示关闭 Top-k。本组实验里 Top-p 是�
 
 ```python
 def apply_temperature(logits, temperature):
+    if temperature <= 0:
+        raise ValueError("temperature must be > 0")
+
     return logits / temperature
 
 
