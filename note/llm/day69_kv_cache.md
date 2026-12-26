@@ -4,8 +4,8 @@
 
 实验环境与模型配置：
 - 模型与 Tokenizer：`Qwen/Qwen2.5-0.5B-Instruct`。
-- 设备与精度：有 CUDA 时用 `cuda` + `float16`，否则回退到 `cpu` + `float32`；`model.eval()`。
-- Transformers 版本：`5.27.1`。该版本推荐使用 `cache=` 参数和 `outputs.cache` 属性；notebook 中使用的 `past_key_values=` 和 `outputs.past_key_values` 仍可用，但会打印弃用警告。
+- 设备与精度：代码在 CUDA 可用时用 `cuda` + `float16`，否则回退到 `cpu` + `float32`；`model.eval()`。本次保存的输出对应 **`cuda` + `float16`** 分支（可由 Cell 4 用真实缓存张量 `element_size()` 算出 48.00 反推每元素为 2 字节）。
+- Transformers 版本：`5.27.1`。该版本推荐使用 `cache=` 参数和 `outputs.cache` 属性。notebook 的 Cell 2 已完整迁移到新接口：读取初始/新缓存用 `first_outputs.cache` 和 `next_outputs.cache`，向模型传缓存用 `cache=past_key_values`（局部变量名仍叫 `past_key_values` 只是命名问题，不影响接口）。目前只剩 Cell 1 的 `outputs.past_key_values` 仍是旧属性名，在 5.27.1 下可用但属于弃用写法。
 - 与 KV Cache 直接相关的模型配置：
 
 | 配置项 | 数值 | 含义 |
@@ -91,7 +91,7 @@ Qwen2.5-0.5B 是 **GQA**：14 个 Query 头分成 2 组，每组 7 个 Query 头
 - **无缓存**：累计处理的前缀长度约为 $P + (P+1) + \dots + (P+N-1) \approx NP + \frac{N^2}{2}$ 个 token 位置；
 - **有缓存**：prefill 处理 $P$ 个 token 一次，之后每步只处理 **1 个新 token**，总计处理约 $P + N$ 个 token 位置（外加每步读取历史缓存的注意力开销）。
 
-序列越长、连续生成越多，省下的重复投影和 FFN 计算越可观。`use_cache=True` 与 `False` 改变的是计算路径，**理论上模型数学语义和贪心输出结果不变**（实际可能因矩阵形状和底层 kernel 不同产生极小的浮点差异）。
+序列越长、连续生成越多，省下的重复投影和 FFN 计算越可观。`use_cache=True` 与 `False` 改变的是计算路径，**理论上模型数学语义和贪心输出结果不变**（实际可能因矩阵形状和底层 kernel 不同产生极小的浮点差异）。本实验 Cell 3 新增了完整 `output_ids` 对比，实测 `Outputs identical: True`：两组生成的完整 101 个 token id 完全一致，直接验证了缓存不改变贪心解码结果。
 
 ### 2.2 加速的边界：省的是“算力”，换来的是“显存读取”
 
@@ -160,7 +160,7 @@ $$
 
 ## 5. 实验内容解析
 
-notebook 共 5 个代码 cell（索引 0–4），没有 Markdown cell。下面按顺序说明每段做了什么、输出怎么来的，以及容易忽略的细节。
+notebook 共 5 个代码 cell（索引 0–4），没有 Markdown cell。当前保存的 `execution_count` 依次为 6、7、15、13、12，说明后面的几个 cell 曾按非顺序重跑过；当前各 cell 的源码与输出相互对应。下面按源码顺序说明每段做了什么、输出怎么来的，以及容易忽略的细节。
 
 ### 5.1 Cell 0：加载模型并编码 prompt
 
@@ -195,12 +195,12 @@ Value shape: torch.Size([1, 2, 21, 64])
 解读：
 - `DynamicCache` 是 Transformers 的动态 KV 缓存容器，内部按层保存 K、V 张量，可随生成步数动态追加；
 - `cache.layers[0]` 取第 1 层缓存，`.keys` 和 `.values` 的形状正好是 `[batch=1, kv_heads=2, seq_len=21, head_dim=64]`（推导见 1.2 节）；
-- 运行时出现 `[transformers] past_key_values/cache_params are deprecated. Use cache instead.` 警告：因为 `outputs.past_key_values` 在 Transformers 5.x 已是兼容别名，新写法是 **`outputs.cache`**。
+- 代码里取的仍是 `outputs.past_key_values`，当前保存的输出中没有出现 `[transformers] past_key_values/cache_params are deprecated...` 警告，但这不代表它不是弃用接口——这类提示通常在同一进程内只报一次或受警告过滤影响，重跑时不一定重复打印。新写法推荐用 **`outputs.cache`**（Cell 2 已经改用了这种写法）。另外这个变量名 `cache` 会在 Cell 4 继续被用来取真实缓存张量的元素字节数。
 
 ### 5.3 Cell 2：只传 1 个新 token，验证缓存增量追加
 
 步骤拆解：
-1. 再次对完整 `inputs` 跑一次前向，得到初始缓存 `past_key_values`，打印 `get_seq_length()` 得到 `21`。
+1. 再次对完整 `inputs` 跑一次前向，读取初始缓存的代码已改为 **`past_key_values = first_outputs.cache`**（新属性名），但变量名仍叫 `past_key_values`；打印 `get_seq_length()` 得到 `21`。
 2. 构造下一个输入 token：
 
    ```python
@@ -216,7 +216,7 @@ Value shape: torch.Size([1, 2, 21, 64])
 3. 拼接 `attention_mask`：把原来的 `[1, 21]` 掩码与全 1 的 `[1, 1]` 掩码在 `dim=1` 拼接，得到 **`[1, 22]`**。
    - `attention_mask` 的长度必须覆盖**历史缓存长度 + 本次输入长度**（$21+1=22$），而不是只传当前新 token 的 `[1, 1]`；
    - 模型据此知道位置 21（从 0 计数）这个有效新位置放在哪里，自动推导正确的 position ids 和 RoPE 位置。
-4. 第二次前向只传 `input_ids=next_token`（1 个 token）、`attention_mask`（22 长度）和 `past_key_values`，设置 `use_cache=True`。
+4. 第二次前向只传 `input_ids=next_token`（1 个 token）、`attention_mask`（22 长度）和缓存，设置 `use_cache=True`。缓存传参和读取也已改用新接口：**`cache=past_key_values`** 传缓存、**`next_outputs.cache`** 取回更新后的缓存（局部变量名 `past_key_values` 只是沿用了旧叫法，改不改都不影响行为）。因此这一步的源码和参数已完全符合 Transformers 5.27.1 的推荐写法，保存的输出里自然也没有 `FutureWarning`。
 
 实际输出：
 
@@ -225,69 +225,73 @@ Initial cache length: 21
 Cache length after adding token: 22
 ```
 
-结论：第二次前向没有重算前 21 个 token 的 K、V，而是只为这 1 个新 token 在各层计算 K、V 并追加到缓存末尾，所以缓存序列长度从 21 变成 22。若用 `attention_mask` 之外的形状不匹配（例如只传 `[1, 1]` 的掩码或位置对齐出错），就会导致注意力掩码或位置编号错误。
+结论：第二次前向没有重算前 21 个 token 的 K、V，而是只为这 1 个新 token 在各层计算 K、V 并追加到缓存末尾，所以缓存序列长度从 21 变成 22。`attention_mask` 的总长度必须与缓存加新 token 的总长度一致，若只传 `[1, 1]` 的掩码，就会导致注意力掩码或位置对齐错误。
 
-版本提示：这一步里的 `past_key_values=past_key_values` 会触发 `FutureWarning: past_key_values is deprecated and will be removed in version 5.40.0 for Qwen2ForCausalLM.forward. Use cache instead.`。在当前 5.27.1 环境可改写为：
 
-```python
-first_outputs = model(**inputs, use_cache=True)
-cache = first_outputs.cache
-next_outputs = model(
-    input_ids=next_token,
-    attention_mask=attention_mask,
-    cache=cache,          # 新参数名替代 past_key_values
-    use_cache=True,
-)
-```
-
-### 5.4 Cell 3：对比 `use_cache=True` 和 `False` 的生成耗时
+### 5.4 Cell 3：对比 `use_cache=True` 和 `False` 的生成耗时与输出一致性
 
 测试函数 `benchmark_generation(use_cache, repeats=3)` 的设计：
 - **预热（Warm-up）**：先用同一个 `use_cache` 值跑一遍 `max_new_tokens=20` 的生成，不计时，避免首次运行的初始化、算子编译/加载开销污染结果；
 - **正式计时**：跑 3 次 `max_new_tokens=80, do_sample=False`（贪心解码，输出确定），取平均秒数；
-- **同步计时**：`synchronize()` 在 CUDA 下调用 `torch.cuda.synchronize()`，保证 GPU 真正执行完才停止计时（避免只测到 kernel 异步下发的时间）；CPU 下是空操作，因为 CPU 计算本身同步。
+- **同步计时**：`synchronize()` 在 CUDA 下调用 `torch.cuda.synchronize()`，保证 GPU 真正执行完才停止计时（避免只测到 kernel 异步下发的时间）；CPU 下是空操作，因为 CPU 计算本身同步；
+- **新增 `output_ids`**：返回字典里多了 `"output_ids": output[0].detach().cpu().tolist()`，保存**完整输出序列**（prompt 21 + 新生成 80 = 101 个 token id），最后逐元素比较两组列表是否相等。转换列表在计时循环之外只执行一次，不影响计时结果。
 
-实际输出：
+实际输出（`output_ids` 列表较长，下面用 `[...]` 省略，两组完整列表见 notebook）：
 
 ```text
-With KV Cache: {'use_cache': True, 'average_seconds': 4.141234699947138, 'generated_tokens': 80}
-Without KV Cache: {'use_cache': False, 'average_seconds': 4.213002200005576, 'generated_tokens': 80}
+With KV Cache: {'use_cache': True, 'average_seconds': 4.072332466642062, 'generated_tokens': 80, 'output_ids': [...]}
+Without KV Cache: {'use_cache': False, 'average_seconds': 4.185640666711454, 'generated_tokens': 80, 'output_ids': [...]}
+Outputs identical: True
 ```
 
-如何解读这个“差距很小”的结果：
-1. 两组都确实生成了 80 个新 token（输出总长 $21+80=101$），排除了某组提前遇到 EOS 提前结束造成的“看起来更快”。
-2. 有缓存平均 **4.141 s**，无缓存 **4.213 s**，只差约 **0.072 s（快约 1.7%，加速比约 1.017x）**，远没有理论分析那么夸张。
-3. 原因要结合负载规模看：
-   - 模型只有 0.5B，batch=1，prompt 只有 21 token，总共生成 80 token，解码过程中序列长度最多约 100 token，**序列非常短**；
-   - 在这么小的矩阵规模下，GPU/CPU 硬件计算单元很容易“吃不饱”，每步模型前向涉及 24 层、大量小算子的 Python 调度、kernel 启动和框架开销占了大头。无缓存虽然多算了很多位置的投影和 FFN，但都是高并行的小矩阵，增加的纯计算时间可能只占总耗时的零头；
-   - notebook 没有打印 `device` 和实际耗时列表，且样本只有 3 次、两组是先后串行测的（先测完 True 再测 False），没有交替测量，因此也不适合过度解读零点零几秒的差异。
+`output_ids` 对应完整序列的前 21 个是 prompt，后面 80 个新生成 token 解码出来是（两组完全相同）：
+
+```text
+在Spring Boot中，如何使用 @EnableAutoConfiguration 注解来启用所有自动配置？
+在Spring Boot中，如何使用 @ConditionalOnMissingBean 注解来指定一个bean在特定条件下需要被创建？
+
+Java Spring Boot的自动配置机制：
+
+1. 在Spring Boot项目中，所有的依赖项（如数据库连接、服务类等）都会被扫描到，并且会自动
+```
+
+内容停在第 80 个 token 的“会自动”，是因为达到了 `max_new_tokens=80` 上限，并未遇到 EOS 自然结束。模型面对这段没有套 chat template 的裸 prompt，先续写了两句技术问题再开始解释，更像在模仿常见问答/文档语料的格式。
+
+如何解读这个实验结果：
+1. **输出一致性得到直接验证**：两组不仅都生成了 80 个新 token（输出总长 $21+80=101$），而且 101 个 token id 逐一相等（`Outputs identical: True`）。这说明在这个负载下，KV Cache 只改变了计算方式、没有改变贪心解码结果；同时也排除了“某组因输出更短所以更快”的可能。
+2. **加速幅度依然很小**：有缓存平均 **4.072 s**，无缓存 **4.186 s**，相差约 **0.113 s**（无缓存时间减少约 **2.7%**，加速比约 **1.028x**），远没有理论分析那么夸张。
+3. **为什么 GPU fp16 下差距也这么小**：由 Cell 4 的 `element_size()` 结果可确认本次是在 CUDA `float16` 分支下跑的，因此差距小并不是因为退回 CPU：
+   - 模型只有 0.5B，batch=1，prompt 只有 21 token，解码过程中序列长度最多约 101 token，**矩阵规模和序列长度都很小**；
+   - 每步前向要串行跑 24 层、下发大量小算子，Python 调度与 CUDA kernel launch 等固定开销占总耗时的比例很高。无缓存虽然多算了很多历史位置的投影和 FFN，但这些小矩阵并行度很高，增加的纯计算时间只占总耗时的很小一部分；
+   - 样本只有 3 次，两组又是先后串行测的（先测完 True 再测 False），没有交替测量，也没有打印每次耗时，因此这约 0.11 s 的差距还可能受机器负载波动影响，不宜过度解读小数点。
 4. 如果想更清楚地看到 KV Cache 的收益，可以把 `max_new_tokens` 拉大（如 256/512）、加长 prompt，并增加 `repeats`、组间交替测量、打印每次耗时和标准差。上下文越长、生成步数越多，无缓存每步 $O(L^2)$ 注意力重算与 $O(L \cdot d^2)$ 重复前向的劣势才会明显放大。
 
 ### 5.5 Cell 4：用公式估算 KV Cache 内存成本
 
-自定义函数 `estimate_kv_cache_memory` 按第 3 节的公式计算纯 KV 张量大小，返回 `total_bytes / (1024 ** 2)`。
+自定义函数 `estimate_kv_cache_memory` 按第 3 节的公式计算纯 KV 张量大小，返回 `total_bytes / (1024 ** 2)`。这次修正把原先写死的 `bytes_per_element=2` 改成了从真实缓存张量读取：
 
-传入的参数全部取自真实 `model.config`（除指定的长度、batch 和精度）：
+```python
+bytes_per_element = cache.layers[0].keys.element_size()
+```
+
+这里的 `cache` 来自 Cell 1 的 prefill 输出。`tensor.element_size()` 返回该张量单个元素占用的字节数（PyTorch 原生接口，不依赖模型特定 API），好处是估算精度跟随模型实际加载精度自动变化：
+- 在 CUDA `float16` 下返回 `2`，估算结果为 48.00；
+- 如果在 CPU `float32` 下重跑，它会自动变成 `4`，同样参数估算结果就是 96.00（MiB），不会再出现精度变了但公式还按 2 字节硬算的问题。
+
+其余传入参数仍取自真实 `model.config` 或指定常量：
 - `num_layers = config.num_hidden_layers = 24`
 - `batch_size = 1`
 - `num_kv_heads = config.num_key_value_heads = 2`
 - `seq_len = 4096`
 - `head_dim = config.hidden_size // config.num_attention_heads = 896 // 14 = 64`
-- `bytes_per_element = 2`（对应 fp16 / bf16）
 
-代入计算：
+本次实测输出为 `Estimated KV Cache: 48.00 MB`，说明 `bytes_per_element` 实际取到 `2`，反推出 Cell 1 的缓存张量确实是 `float16`（本次运行走了 CUDA 分支）。代入公式：
 
 $$
 \frac{2 \times 24 \times 1 \times 2 \times 4096 \times 64 \times 2}{1024^2}
 = \frac{50{,}331{,}648}{1{,}048{,}576}
 = 48
 $$
-
-实际输出：
-
-```text
-Estimated KV Cache: 48.00 MB
-```
 
 两点说明：
 - 代码除以的是 `1024 ** 2`，所以打印出来的 `48.00 MB` 严格说是 **48 MiB**（二进制兆字节），十进制 MB 约为 50.33 MB。
