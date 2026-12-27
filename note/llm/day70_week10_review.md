@@ -82,6 +82,13 @@ kv cache的实际应用，切换模型或者更改模型参数是否意味着丢
 2. 更改模型参数：看改的是哪类参数。
 - 影响 K/V 计算的：模型权重（微调、换 checkpoint）、层数、num_key_value_heads、head_dim、RoPE 的 theta/缩放方式——旧 cache 失效或位置对不齐。
 - 只影响最后选词的：Temperature、Top-k、Top-p、max_new_tokens——它们只作用在 logits 和后处理上，不改变已生成 token 的隐藏状态和 K/V，已有 cache 可以继续用。
+3. 更改思考强度：相同模型、不同思考强度，通常可以复用 KV Cache，但能复用多少，取决于思考强度是否改变了模型的输入 Token 或计算路径。
+### Prefix Caching（前缀缓存）
+例如，一个金融 AI Agent：
+- 所有请求共用一份很长的 System Prompt。
+- 每个请求有不同的用户问题。
+- 有的请求要求快速回答，有的请求要求深入分析。
+那么可以先计算公共 System Prompt 的 KV Cache，再让不同请求复用公共前缀，减少重复 Prefill 计算。
 
 ## 5. Next Week Priorities
 
