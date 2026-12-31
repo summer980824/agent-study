@@ -1,6 +1,13 @@
 import json
 
-from agent_study.tools import get_transaction_summary, load_tool_schema
+import jsonschema
+import pytest
+
+from agent_study.tools import (
+    execute_tool_call,
+    get_transaction_summary,
+    load_tool_schema,
+)
 
 
 def test_tool_schema_matches_function_contract():
@@ -41,3 +48,46 @@ def test_get_transaction_summary_is_read_only():
     second = get_transaction_summary("TX202612310001", True)
     assert second["status"] == "PENDING_REVIEW"
     assert len(second["recent_events"]) == 3
+
+
+def test_execute_tool_call_accepts_flat_and_nested_formats():
+    flat = {
+        "name": "get_transaction_summary",
+        "arguments": {"transaction_id": "TX202612310001", "include_recent_events": False},
+    }
+    nested = {
+        "id": "call_1",
+        "function": {
+            "name": "get_transaction_summary",
+            "arguments": json.dumps(
+                {"transaction_id": "TX202612310001", "include_recent_events": True}
+            ),
+        },
+    }
+    assert "recent_events" not in execute_tool_call(flat)
+    assert len(execute_tool_call(nested)["recent_events"]) == 3
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"transaction_id": "TX202612310001"},  # missing required
+        {"transaction_id": "TX202612310001", "include_recent_events": "yes"},  # wrong type
+        {"transaction_id": 123, "include_recent_events": True},  # wrong type
+        {
+            "transaction_id": "TX202612310001",
+            "include_recent_events": True,
+            "approve": True,  # additionalProperties: false
+        },
+    ],
+)
+def test_execute_tool_call_rejects_invalid_arguments(arguments):
+    with pytest.raises(jsonschema.ValidationError):
+        execute_tool_call({"name": "get_transaction_summary", "arguments": arguments})
+
+
+def test_execute_tool_call_rejects_unknown_tool():
+    with pytest.raises(ValueError, match="Unknown or disallowed tool"):
+        execute_tool_call(
+            {"name": "approve_transaction", "arguments": {"transaction_id": "TX202612310001"}}
+        )

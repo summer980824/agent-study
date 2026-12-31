@@ -5,7 +5,7 @@
 实验条件与组件：
 - 模型与推理后端：Ollama 本地 `qwen2.5:0.5b-instruct-q8_0`（能力声明含 `tools`），接口 `http://127.0.0.1:11434/api/chat`（`stream=False`，`options={"temperature": 0, "seed": 42}`，客户端用 `ProxyHandler({})` 绕过系统代理直连本地端口，同 D72/D73 做法）。
 - 工具 Schema：`agent_study/tools/schemas/get_transaction_summary.json`，描述只读的交易摘要查询工具。
-- 工具实现：`agent_study/tools/transaction_summary.py` 的 `get_transaction_summary(transaction_id, include_recent_events)`，查询本地 JSON 数据表 `agent_study/tools/data/transactions.json`（只读，不修改任何数据）。
+- 工具实现与执行入口：`agent_study/tools/transaction_summary.py` 的 `get_transaction_summary(transaction_id, include_recent_events)`（查询本地 JSON 数据表 `agent_study/tools/data/transactions.json`，只读）和 `execute_tool_call(tool_call)`（先用 `jsonschema.validate` 按 schema 校验参数、检查工具白名单，再分发到具体函数；依赖 `jsonschema>=4.26.0` 已加入 `pyproject.toml`）。
 - 实验真实结果：模型对「查询交易 TX202612310001，需要最近的事件记录」准确返回 `tool_calls`，参数为 `{"transaction_id": "TX202612310001", "include_recent_events": true}`；本地函数执行后把结果以 `role="tool"` 回填，第二轮推理给出了基于真实金额（98000 CNY）、状态（`PENDING_REVIEW`）和 3 条风险事件的分析结论。
 
 ## 1. Tool Calling 的完整生命周期
@@ -23,7 +23,7 @@
 - Ollama `/api/chat`（以及 OpenAI Chat Completions API）要求把 `name/description/parameters` **嵌套在 `function` 字段里**：
   `{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}`
 
-notebook 第 4 个 cell 做的就是这次转换，原样传扁平格式给 Ollama 会导致工具不被识别。
+notebook 最后一个 cell 做的就是这次转换，原样传扁平格式给 Ollama 会导致工具不被识别。
 
 ### 第 2 步：模型决策并生成 Tool Call Request
 
@@ -59,9 +59,9 @@ notebook 第 4 个 cell 做的就是这次转换，原样传扁平格式给 Olla
 
 宿主拿到 `tool_calls` 后，**不能直接盲信就执行**，标准的顺序是：
 1. **白名单路由检查**：`func["name"]` 必须在本地工具注册表（本实验 `tool_dispatch = {"get_transaction_summary": get_transaction_summary}`）里，模型幻觉出的工具名一律拒绝。
-2. **参数契约校验**：参数键集合是否越界（`set(args) <= set(parameters["properties"])`，正式项目用 `jsonschema` 或 Pydantic 按 schema 校验）、类型是否正确、必填项是否齐全。
-3. **调用本地函数**：`tool_result = get_transaction_summary(**args)`。这是普通的 Python 函数调用，模型完全不参与这一过程，也不会触发什么远端魔法。
-4. **序列化结果**：把返回的 dict 用 `json.dumps(..., ensure_ascii=False)` 转成字符串，作为工具结果文本。若执行抛异常，通常也把错误信息包装成结构化结果返回给模型，而不是让整个 Agent 直接崩溃。
+2. **参数契约校验（真正用 `jsonschema` 做 Schema 验证）**：不能只靠 `assert set(args) <= ...` 或肉眼检查，而是用 `jsonschema.validate(instance=args, schema=tool["parameters"])` 做完整 JSON Schema 验证——一次性检查必填项（`required`）、字段类型（`string`/`boolean` 等，`"yes"` 字符串会被判为非 `boolean` 拒绝）、多余字段（`additionalProperties: false` 拦截如 `approve: true` 这类越权参数注入）。参数不合法时抛出 `jsonschema.ValidationError`，此时**函数绝不能执行**。本实验把这套逻辑封装在 `execute_tool_call(tool_call)` 中。
+3. **调用本地函数**：校验通过后才执行 `TOOL_DISPATCH[name](**args)`，如 `get_transaction_summary(**args)`。这是普通的 Python 函数调用，模型完全不参与这一过程，也不会触发什么远端魔法。
+4. **序列化结果并处理校验/执行失败**：把返回的 dict 用 `json.dumps(..., ensure_ascii=False)` 转成字符串，作为工具结果文本。若 Schema 校验失败或工具名不在白名单，notebook 里会捕获 `(jsonschema.ValidationError, ValueError)`，构造 `{"found": false, "error": "..."}` 作为 `role="tool"` 结果回传给模型，让模型看到失败原因并自行修正参数或如实告知用户，而不是让整个 Agent 崩溃（也未产生任何副作用）。
 
 ### 第 4 步：把工具结果回填进对话上下文（Append Messages）
 
@@ -159,14 +159,14 @@ notebook 第 4 个 cell 做的就是这次转换，原样传扁平格式给 Olla
   - `additionalProperties: false`：禁止模型传入任何未在 `properties` 中声明的多余字段，防止幻觉参数污染后端调用。
 - **`strict: true`**：向支持严格模式的模型 API（如 OpenAI Structured Outputs）声明**严格按 schema 约束解码参数**，尽量保证输出在语法和结构上 100% 合法。
 
-  但要注意：**本地 Ollama 等开源推理端对 `strict` 字段的处理有限**，不能保证所有情况都不传错参数。所以 `strict: true` 不能替代宿主侧的运行时参数校验（notebook 里仍保留了 `assert set(args) <= set(parameters["properties"])` 兜底）。
+  但要注意：**本地 Ollama 等开源推理端对 `strict` 字段的处理有限**，不能保证所有情况都不传错参数。所以 `strict: true` 不能替代宿主侧的运行时参数校验——本实验在执行入口 `execute_tool_call` 里用 `jsonschema.validate` 做服务端硬校验兜底，notebook 第 4 个 cell 实测了三种非法参数均被 `ValidationError` 拦截（缺 `include_recent_events`、`include_recent_events="yes"` 字符串、多传 `approve=True` 多余字段），越权工具名 `approve_transaction` 则被白名单检查拦截。
 
 ### 3.2 四个核心作用总结
 
 1. **生成侧的契约（告诉模型怎么“下单”）**
    Schema 随 `tools` 传入模型上下文，是模型生成 `tool_calls` 的格式模板与约束依据。它相当于模型与后端之间的 **API 接口定义文档（类似 Java 的接口签名 + Swagger/OpenAPI 定义）**。没有它，模型只能靠 prompt 文字描述去猜参数格式，极易输出不可解析的散文。
 2. **校验侧的契约（宿主拒绝坏请求的标尺）**
-   Request 到 Execution 之间可以用 JSON Schema 校验库（Python `jsonschema` 或 Pydantic）做自动化验证。但要注意：**Schema 校验通过 ≠ 业务合法**。Schema 只能保证 `transaction_id` 是 string 且必填，不能保证这笔交易真的存在、当前操作人有权限查看——业务校验仍要在函数内部完成。
+   Request 到 Execution 之间用 `jsonschema` 库做自动化验证（`jsonschema.validate(instance=args, schema=schema["parameters"])`），把 schema 文件直接变成运行时的强制约束，而不只是静态说明文档。但要注意：**Schema 校验通过 ≠ 业务合法**。Schema 只能保证 `transaction_id` 是 string 且必填，不能保证这笔交易真的存在、当前操作人有权限查看——业务校验仍要在函数内部完成。
 3. **解耦文档、模型与实现**
    Schema 独立成文件后，可以在不启动模型的单元测试里检查契约完整性（如 `tests/test_transaction_summary.py` 和 notebook 第 1 个 cell 断言必填字段、`additionalProperties`），也便于前端、后端、算法三方对齐。生产环境中也可以反过来由代码生成 Schema（Pydantic model、装饰器反射函数签名），避免手写 JSON 与 Python 函数签名漂移——一旦 `additionalProperties: false` 或 `properties` 里多了函数不接受的参数，`func(**args)` 就会抛 `TypeError: unexpected keyword argument`。
 4. **划定模型的能力边界（能力面最小化）**

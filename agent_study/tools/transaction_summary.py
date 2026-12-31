@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import jsonschema
+
 DATA_PATH = Path(__file__).resolve().parent / "data" / "transactions.json"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "get_transaction_summary.json"
 
@@ -36,3 +38,23 @@ def get_transaction_summary(
     if include_recent_events:
         summary["recent_events"] = record["recent_events"]
     return summary
+
+
+TOOL_DISPATCH = {
+    "get_transaction_summary": get_transaction_summary,
+}
+
+
+def execute_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
+    """Validate a tool call against its JSON Schema and execute the mapped function."""
+    function_spec = tool_call.get("function", tool_call)
+    name = function_spec["name"]
+    raw_args = function_spec["arguments"]
+    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+
+    schema = load_tool_schema()
+    if name not in TOOL_DISPATCH or name != schema["name"]:
+        raise ValueError(f"Unknown or disallowed tool: {name}")
+
+    jsonschema.validate(instance=args, schema=schema["parameters"])
+    return TOOL_DISPATCH[name](**args)
