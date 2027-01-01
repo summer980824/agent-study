@@ -131,6 +131,22 @@ class TestRiskIndicators:
             _valid(risk_indicators={"indicator": "ok"})
 
 
+class TestExtraFields:
+    def test_rejects_an_unknown_field(self):
+        with pytest.raises(ValidationError) as excinfo:
+            _valid(approve=True)
+        assert excinfo.value.errors()[0]["loc"] == ("approve",)
+        assert excinfo.value.errors()[0]["type"] == "extra_forbidden"
+
+    def test_rejects_unknown_field_via_model_validate_json(self):
+        raw = (
+            '{"risk_level":"LOW","summary":"ok","risk_indicators":[],'
+            '"requires_manual_review":false,"extra_field":"injected"}'
+        )
+        with pytest.raises(ValidationError):
+            RiskAssessment.model_validate_json(raw)
+
+
 class TestJsonSchema:
     def test_declares_all_fields_as_required(self):
         schema = RiskAssessment.model_json_schema()
@@ -140,6 +156,9 @@ class TestJsonSchema:
             "risk_indicators",
             "requires_manual_review",
         }
+
+    def test_forbids_additional_properties(self):
+        assert RiskAssessment.model_json_schema()["additionalProperties"] is False
 
     def test_risk_level_enum_is_exposed_for_structured_output(self):
         schema = RiskAssessment.model_json_schema()

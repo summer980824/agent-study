@@ -1,11 +1,11 @@
 # D75 — Structured Generation（结构化生成）与 JSON Schema 契约
 
-实验 notebook：`notebooks/day75_structured_generation.ipynb`（原有 3 个 cell，已在本机复现且结果一致；下文 1.5 节另附笔记补充的对照实验）。相关笔记：`day74_tool_calling.md`、`day73_prompt_versioning.md`、`day67_chat_template.md`、`../structured_output.md`。
+实验 notebook：`notebooks/day75_structured_generation.ipynb`（4 个 cell，均已在本机实际执行并保留真实输出；下文 1.6 节另附笔记补充的对照实验）。相关笔记：`day74_tool_calling.md`、`day73_prompt_versioning.md`、`day67_chat_template.md`、`../structured_output.md`。
 
 实验条件与组件：
 - 模型与推理后端：Ollama 本地 `qwen2.5:0.5b-instruct-q8_0`，接口 `http://127.0.0.1:11434/api/chat`（`stream=False`，`options={"temperature": 0, "seed": 42}`，客户端用 `urllib.request` + `ProxyHandler({})` 绕过系统代理直连本地端口，同 D72/D73/D74）。
-- Schema 定义：`agent_study/tools/risk_assessment.py` 的 Pydantic 模型 `RiskAssessment` 与枚举 `RiskLevel`（`LOW` / `MEDIUM` / `HIGH`）。Pydantic 负责定义模型、生成 JSON Schema 和执行 Python 侧校验；JSON Schema 负责跨语言/跨进程传递这份契约（也作为推理后端的约束解码输入）。
-- 离线契约测试：`tests/test_risk_assessment.py`（47 个用例覆盖字段必填、`min_length=1`、枚举取值、列表元素类型和 JSON Schema 导出，毫秒级跑完，不依赖模型在线）。
+- Schema 定义：`agent_study/tools/risk_assessment.py` 的 Pydantic 模型 `RiskAssessment` 与枚举 `RiskLevel`（`LOW` / `MEDIUM` / `HIGH`）。`RiskAssessment` 配了 `model_config = ConfigDict(extra="forbid")`，拒绝多余字段并导出 `additionalProperties: false`。Pydantic 负责定义模型、生成 JSON Schema 和执行 Python 侧校验；JSON Schema 负责跨语言/跨进程传递这份契约（也作为推理后端的约束解码输入）。
+- 离线契约测试：`tests/test_risk_assessment.py`（50 个用例覆盖字段必填、`min_length=1`、枚举取值、列表元素类型、多余字段拒绝和 JSON Schema 导出，毫秒级跑完，不依赖模型在线）。
 
 ## 1. Notebook 实验记录
 
@@ -35,6 +35,7 @@ D73 用纯 Prompt 约束风控输出格式，实测小模型连「处置建议�
       "type": "string"
     }
   },
+  "additionalProperties": false,
   "properties": {
     "risk_level": {
       "$ref": "#/$defs/RiskLevel",
@@ -73,37 +74,45 @@ D73 用纯 Prompt 约束风控输出格式，实测小模型连「处置建议�
 - 枚举被抽成 `$defs` + `$ref`（部分只支持 schema 子集的约束解码器对嵌套 `$ref` 支持有限，遇到兼容性问题可改用 `Literal["LOW", "MEDIUM", "HIGH"]` 内联生成 `enum`）。
 - 每个字段的 `Field(description=...)` 被保留下来——`description` 同时是给模型看的字段语义说明。
 - **`min_length=1` 原样导出为 `minLength: 1`**，但纯空白 `" "` 长度也是 1，依然合法（见 2.2）。
-- **`RiskAssessment` 没配 `extra="forbid"`，所以导出的 schema 没有 `additionalProperties: false`**（对比 `agent_study/structured_output.py` 里的 `TaskSchema`）。多余字段在标准 JSON Schema 里默认是允许的。
+- **`RiskAssessment` 配了 `ConfigDict(extra="forbid")`**：导出的 schema 顶层带 `"additionalProperties": false`（会作为约束解码的一部分收紧字段集合），同时 Python 侧校验遇到多余字段直接抛 `extra_forbidden`，不会像 Pydantic 默认 `extra="ignore"` 那样静默丢字段。这一点是在初版实验后专门加固的（初版未配 `extra="forbid"`，多余字段会被静默忽略）。
 
 ### 1.3 Cell 1：带 `format=schema` 的生成函数
 
 核心代码（省略重复的 HTTP 头拼装）：
 
 ```python
-schema = RiskAssessment.model_json_schema()
-payload = {
-    "model": MODEL,
-    "stream": False,
-    "format": schema,                # 关键：把 JSON Schema 对象传给 Ollama
-    "messages": [
-        {"role": "system", "content": (
-            "You are a transaction risk analyst. "
-            "Return a structured risk assessment based only "
-            "on the supplied transaction data. "
-            "Do not invent missing evidence."
-        )},
-        {"role": "user", "content": "Assess this transaction:\n" + json.dumps(transaction, ensure_ascii=False)},
-    ],
-    "options": {"temperature": 0, "seed": 42},
-}
-# POST /api/chat 后：
-raw_json = result["message"]["content"]
-return RiskAssessment.model_validate_json(raw_json)
+def generate_assessment(transaction: dict, num_predict: int = 1024) -> RiskAssessment:
+    schema = RiskAssessment.model_json_schema()
+    payload = {
+        "model": MODEL,
+        "stream": False,
+        "format": schema,                # 关键：把 JSON Schema 对象传给 Ollama
+        "messages": [
+            {"role": "system", "content": (
+                "You are a transaction risk analyst. "
+                "Return a structured risk assessment based only "
+                "on the supplied transaction data. "
+                "Do not invent missing evidence."
+            )},
+            {"role": "user", "content": "Assess this transaction:\n" + json.dumps(transaction, ensure_ascii=False)},
+        ],
+        "options": {"temperature": 0, "seed": 42, "num_predict": num_predict},
+    }
+    # POST /api/chat（timeout=120）后：
+    raw_json = result["message"]["content"]
+    done_reason = result.get("done_reason")
+    if done_reason != "stop":
+        raise RuntimeError(
+            f"Incomplete generation (done_reason={done_reason!r}), "
+            f"refusing to pass output downstream: {raw_json!r}"
+        )
+    return RiskAssessment.model_validate_json(raw_json)
 ```
 
-两个关键设计：
-1. **`format` 传 JSON Schema 对象，而不只是 `"json"`**：Ollama 收到 schema 后会把它编译成解码文法（constrained decoding），在 token 采样阶段就限制模型只能往符合 schema 的方向生成；同时 `RiskAssessment.model_validate_json(raw_json)` 在应用层再做一次完整硬校验兜底（解码后端对 schema 关键字的支持是子集，且网络/截断等异常仍需应用层把关）。
-2. **`description` 与 system prompt 各司其职**：`description` 说明单个字段填什么，system prompt 说明任务规则和边界（只基于给定交易数据、不要编造缺失证据）。但注意后者只是自然语言软约束。
+三个关键设计：
+1. **`format` 传 JSON Schema 对象，而不只是 `"json"`**：Ollama 收到 schema 后会把它编译成解码文法（constrained decoding），在 token 采样阶段就限制模型只能往符合 schema 的方向生成；同时 `RiskAssessment.model_validate_json(raw_json)` 在应用层再做一次完整硬校验兜底。
+2. **显式 `num_predict` 上限 + `done_reason` 检查**：初版没设 `num_predict` 时曾触到 120s 客户端超时。现在默认 `num_predict=1024` 给输出长度封顶（本任务正常输出只有几十到一百多 token，1024 非常宽裕）；更重要的是在解析 JSON **之前**先检查 `done_reason`——只要不是正常结束的 `"stop"`（典型是撞上 `num_predict` 的 `"length"` 截断，或超时/中断等其他非 stop 原因），直接抛 `RuntimeError`，绝不把输出交给下游。若真被 `timeout=120` 等网络层超时打断，`urllib` 抛出的 `TimeoutError` 同样直接向上抛，不会走到 `return`。
+3. **`description` 与 system prompt 各司其职**：`description` 说明单个字段填什么，system prompt 说明任务规则和边界（只基于给定交易数据、不要编造缺失证据）。但注意后者只是自然语言软约束。
 
 ### 1.4 Cell 2：实验输入与实际输出（已复现）
 
@@ -145,7 +154,20 @@ JSON 形式：
 - **结构层面满分**：没有 Markdown 代码块围栏、没有开场白/结束语，四个必填字段齐全，`risk_level` 精确命中枚举 `"HIGH"`（不是 `"High"`、`"高风险"` 或 `"HIGH RISK"`），`risk_indicators` 是 `list[str]`，`requires_manual_review` 是布尔 `true`。`model_validate_json` 一次通过。
 - **内容层面只能算及格**：`summary` 几乎原样照抄了输入的 `description`；`risk_indicators` 把金额、币种、状态、描述四个字段机械地各列一条（币种是 CNY 本身并不算风险证据）；`98000` 为什么算「大额」也没有输入内的历史基线支撑。这恰好直观展示了：**Schema 保证输出“长得像合格的风险评估”，不保证它“判断得准、证据扎实”**。
 
-### 1.5 补充对照实验（笔记补充，非 notebook 原 cell）
+### 1.5 加固验证（Cell 3）
+
+Cell 3 用两个轻量断言验证上面提到的两处加固，notebook 实际输出：
+
+```text
+Length guard triggered: Incomplete generation (done_reason='length'), refusing to pass output downstream: '{\n  "risk_level": "HIGH",\n  "summary":'
+additionalProperties: False
+Extra field rejected: ('approve',) extra_forbidden
+```
+
+- **截断拦截实测**：把 `num_predict` 故意压到 `16` 调 `generate_assessment`，模型刚生成到 `"summary":` 就被迫停下，Ollama 返回 `done_reason='length'`。`generate_assessment` 在 `model_validate_json` 之前抛出 `RuntimeError`，半截 JSON 不会流向下游。正常调用不传小 `num_predict` 时 `done_reason='stop'`，Cell 2 结果与加固前完全一致（`risk_level=HIGH` 等）。
+- **多余字段拦截实测**：`additionalProperties` 为 `False`；传入带 `"approve": True` 的 dict 立即抛 `ValidationError`，错误类型为 `extra_forbidden`、定位在 `('approve',)`——这类越权参数（同 D74 的 `approve` 注入例子）既不能混过 Schema 校验，也不能触发任何审批动作。
+
+### 1.6 补充对照实验（笔记补充，非 notebook 原 cell）
 
 为了看清 `format=schema` 到底起了什么作用，用**同一模型、同一交易输入、同一 `temperature=0, seed=42`** 在本机跑了对照组（请求级另加 `num_predict=512` 防失控）：
 
@@ -156,14 +178,14 @@ JSON 形式：
 | C | `"json"` | 仅约束必须是 JSON，不约束 schema | `{"risk_assessment": {"risk_category": "High", "potential_risks": [{"risk_type": "Fraud", ...}], "mitigation_strategy": ...}}` | `json.loads` **成功**，但 Pydantic 报 **4 个校验错误**（4 个契约字段一个都没有，还多套了一层 `risk_assessment`） |
 | D | 不传 | system prompt 口头指定 4 个字段名并写明 "Return JSON with keys ..." | 外层包了 ```` ```json ... ``` ```` Markdown 围栏；`risk_level` 是 `"HIGH"`，但 `risk_indicators` 元素是 `{"indicator": "Transfer amount", "value": 98000}` 这样的对象 | 直接 `json.loads` 因围栏失败；剥掉围栏后数组元素类型也不符合 `list[str]` |
 
-补充两组不经过模型、直接测契约边界的验证（用 `RiskAssessment` 直接校验）：
+补充一组不经过模型、直接测契约边界的验证（用 `RiskAssessment` 直接校验）：
 
-1. **语义矛盾 + 纯空白摘要照常通过**：
-   `{"risk_level": "LOW", "summary": " ", "risk_indicators": [], "requires_manual_review": true}` → `model_validate` 通过。风险等级 LOW 却要求人工审核、`summary` 只有一个空格，Schema 和默认 Pydantic 规则都管不着。
-2. **多余字段被静默丢弃**：
-   传入含 `"extra_field": "injected"` 的 JSON → `model_validate_json` 通过，但实例上 `hasattr(m, "extra_field")` 为 `False`。原因是 `RiskAssessment` 未声明 `additionalProperties: false` 且 Pydantic 默认 `extra="ignore"`（校验能过，但数据被悄悄丢掉，和 `note/structured_output.md` 里 `TaskSchema` 的教训一致）。
+- **语义矛盾 + 纯空白摘要照常通过**：
+  `{"risk_level": "LOW", "summary": " ", "risk_indicators": [], "requires_manual_review": true}` → `model_validate` 通过。风险等级 LOW 却要求人工审核、`summary` 只有一个空格，Schema 和当前 Pydantic 规则都管不着。
 
-补充观察：在一次不带 `num_predict` 上限、不传 `format` 的首次调用中，请求触到了 120s 客户端超时；加上 `num_predict=512` 后同组输入正常在 295 个 token 结束。无论原因是冷加载还是无约束长输出，工程上都说明**超时和最大输出 token 数必须显式设置**，不能依赖模型自己及时收尾。
+补充观察（也是加固 `generate_assessment` 的直接动因）：初版 notebook 没设 `num_predict`，在补充实验的一次不传 `format` 调用中，请求触到了 120s 客户端超时；加上 `num_predict` 后同组输入正常在 295 个 token 结束。无论超时原因是冷加载还是无约束长输出，工程上都说明**最大输出 token 数和超时必须显式设置，且非 `stop` 结束必须显式拦截**，不能依赖模型自己及时收尾，也不能把截断产物当成完整结果。
+
+（另注：初版 `RiskAssessment` 未配 `extra="forbid"` 时，实测多余字段 `"extra_field"` 会随 `model_validate_json` 静默丢弃——这正是后来加上 `ConfigDict(extra="forbid")` 的原因。）
 
 ## 2. JSON Schema 能约束什么，不能约束什么
 
@@ -201,11 +223,10 @@ JSON 形式：
 4. **业务术语的阈值与口径定义**：
    - Schema 知道有 `LOW/MEDIUM/HIGH` 三个标签，却不知道“金额 > 50000 且无历史记录算 HIGH”。它只定义标签的拼写，不定义标签背后的业务规则——阈值口径必须靠规则代码或外部工具查询（D74）注入上下文。
 5. **未开启严格模式时的多余字段（及不同校验器的行为差异）**：
-   - 没写 `additionalProperties: false` 时，JSON Schema 标准允许额外字段。
-   - 即使多余字段进来了，Pydantic 默认 `extra="ignore"` 会**静默丢弃**（实测 `extra_field` 校验后消失），而标准 `jsonschema` 库校验 dict 时则会保留。若希望多余字段直接报错（Fail Fast），应像 `TaskSchema` 一样同时配 Pydantic `extra="forbid"`（自动带出 `additionalProperties: false`），让“提示给模型的契约”和“事后校验的尺子”保持一致。
+   - 不写 `additionalProperties: false` 时，JSON Schema 标准允许额外字段；同时 Pydantic 默认 `extra="ignore"` 会把多余字段**静默丢弃**（本模型初版实测 `extra_field` 校验后直接消失），而标准 `jsonschema` 库校验 dict 时则会保留。本模型现已加 `extra="forbid"` 同时收紧解码 schema 和 Pydantic 校验（与 `TaskSchema` 一致），让“提示给模型的契约”和“事后校验的尺子”保持同一把 Fail Fast 的尺。若只改 Pydantic 不配 `extra="forbid"`，就会出现解码器放行额外字段、事后校验又默许的缝隙。
 6. **解码器不支持关键字 / 运行期截断 / 假支持**：
    - 推理端对 `format`（如 `date-time`、邮箱格式）、复杂正则、`if/then` 的支持不一；某些平台传了 `response_format` 也根本不做约束解码（`note/structured_output.md` 实测本项目配置的 MiniMax 端点 `response_format` 形同虚设，HTTP 200 但输出散文）。所以**“HTTP 200”或“传了 schema 参数”都不能当作格式有保障的证据**，事后校验永远不可省。
-   - 即使解码文法完全正确，若生成到一半撞上 `num_predict` / `max_tokens` 上限（或超时断流），拿到的仍是不完整字符串，`json.loads` 照样失败——所以结构化输出链路仍要先检查 `done_reason` / `finish_reason` 是否为正常结束。
+   - 即使解码文法完全正确，若生成到一半撞上 `num_predict` / `max_tokens` 上限（`done_reason="length"`）或超时断流，拿到的仍是不完整结果——不能把“HTTP 请求成功返回了 200 + content 非空”当成完整结果。本实验 `generate_assessment` 已显式检查 `done_reason == "stop"` 并在非 `stop` 时抛 `RuntimeError`；换成其他平台时对应检查 `finish_reason`（注意有些平台正常结束是 `"stop"`、截断是 `"length"`，取值口径要看文档）。
 
 ## 3. 为什么 JSON Schema 可以提高 Agent 稳定性？
 
@@ -246,7 +267,7 @@ Agent 最危险的不是报错退出，而是**带着错数据继续跑**：
 
 ### 3.6 可离线测试、可归因调试，让稳定性可以被度量和持续提升
 
-- **离线可测**：契约本身和 Python 模型的匹配不需要模型在线就能测。`tests/test_risk_assessment.py` 用 47 个确定性用例验证字段必填、枚举边界、空串拒绝、JSON Schema 导出，改动 Schema 后几毫秒就能发现回归。
+- **离线可测**：契约本身和 Python 模型的匹配不需要模型在线就能测。`tests/test_risk_assessment.py` 用 50 个确定性用例验证字段必填、枚举边界、空串拒绝、多余字段拒绝与 `additionalProperties: false` 导出，改动 Schema 后几毫秒就能发现回归。
 - **失败可归因**：有了 Schema 这道明确分界线，badcase 可以被干净地拆成两类——
   - **契约类失败**（抛 `ValidationError` / 解析失败）：说明解码约束没开、后端不支持某关键字、或发生截断，改工程参数即可，不用去玄学调 Prompt。
   - **契约内的语义失败**（Schema 校验全过，但如 1.4 那样 `summary` 照抄输入、或风险判级不合理）：明确知道问题出在模型能力、Prompt 指令或缺少外部业务数据（该调工具查历史基线了），进而用评测集（如不同金额/状态的交易样本）量化判断准确率，而不是靠肉眼看两条输出感觉“好像变好了”。

@@ -1,6 +1,6 @@
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class RiskLevel(str, Enum):
@@ -10,6 +10,8 @@ class RiskLevel(str, Enum):
 
 
 class RiskAssessment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     risk_level: RiskLevel = Field(
         description="Overall transaction risk level."
     )
