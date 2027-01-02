@@ -37,8 +37,8 @@ def main() -> None:
     print("Total:", len(cases))
     print("Categories:", Counter(c["category"] for c in cases))
 
-    assert len(cases) == 6
-    assert len({c["id"] for c in cases}) == 6
+    assert len(cases) > 0
+    assert len({c["id"] for c in cases}) == len(cases)
 
 
 if __name__ == "__main__":
